@@ -1,0 +1,27 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -m backend.main)",
+      "Bash(python -c \"import fastapi; import uvicorn\")",
+      "Bash(taskkill /PID 25364 /F)",
+      "Bash(netstat -ano)",
+      "Bash(npm install:*)",
+      "Bash(kill -9 228)",
+      "Bash(jobs -l)",
+      "Bash(kill -9 527)",
+      "Bash(curl -s http://localhost:8000/api/status)",
+      "Bash(curl -s http://localhost:8000/api/signals)",
+      "Bash(python -m json.tool)",
+      "Bash(curl -s http://localhost:8000/api/activity)",
+      "Bash(pip install:*)",
+      "Bash(pip-audit -r requirements.txt)",
+      "Bash(python -c \"from backend.config import settings; print\\(''Config OK''\\); print\\(''anthropic_api_key:'', repr\\(settings.anthropic_api_key[:5]\\) if settings.anthropic_api_key else ''not set''\\); print\\(''telegram_bot_token:'', ''set'' if settings.telegram_bot_token else ''not set''\\); print\\(''llm_strategy_enabled:'', settings.llm_strategy_enabled\\)\")",
+      "Bash(powershell.exe -Command \"Get-NetTCPConnection -LocalPort 8000 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess | ForEach-Object { Stop-Process -Id $_-Force -ErrorAction SilentlyContinue }\")",
+      "Bash(powershell.exe -Command \"Get-NetTCPConnection -LocalPort 8000 -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }\")",
+      "Bash(curl -s http://localhost:8000/api/activity?limit=10)",
+      "Bash(xargs ls:*)",
+      "Bash(ls -la /c/Users/thijs/Downloads/*.md /c/Users/thijs/Downloads/*.txt /c/Users/thijs/Downloads/*.pdf)",
+      "Bash(python -c \"from backend.main import app; print\\(''OK''\\)\")"
+    ]
+  }
+}

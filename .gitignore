@@ -1,0 +1,28 @@
+# Environment and secrets
+.env
+*.key
+*.pem
+
+# Database
+warroom.db
+warroom.db-wal
+warroom.db-shm
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Node
+node_modules/
+dist/
+
+# Reports and reviews (contain trading data)
+reports/
+reviews/
+
+# IDE
+.vscode/
+.idea/
