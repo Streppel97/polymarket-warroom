@@ -20,8 +20,11 @@ node_modules/
 dist/
 
 # Reports and reviews (contain trading data)
-reports/
+reports/backtest/
 reviews/
+
+# Keep reports/diagnosis.md and backtest structure tracked
+!reports/
 
 # IDE
 .vscode/
