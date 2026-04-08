@@ -62,7 +62,7 @@ class LLMStrategy:
         self.predictor = predictor
         self.calibration_offset = calibration_offset
         self.min_edge = min_edge
-        self._cache = PredictionCache(ttl_seconds=300)
+        self._cache = PredictionCache(ttl_seconds=getattr(settings, "llm_cache_ttl", 1800))
         # Platt scaling temperature: >1 extremizes, correcting LLM hedging
         self.platt_temperature = 1.5
 

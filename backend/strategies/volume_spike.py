@@ -44,14 +44,18 @@ class VolumeSpikeStrategy:
         if abs(signal.price_change_1h) > self.max_price_change:
             return None
 
-        # Direction: lean toward YES if price is below 0.5, NO if above
-        # (assumption: smart money is accumulating the undervalued side)
-        if signal.current_price_yes < 0.5:
+        # Direction: use 1h price momentum to infer accumulation direction.
+        # Rising price → smart money buying YES → BUY_YES
+        # Falling price → smart money selling YES (buying NO) → BUY_NO
+        # No momentum (flat) → skip, no clear direction
+        if signal.price_change_1h > 0.005:
             direction = TradeDirection.BUY_YES
             entry_price = signal.current_price_yes
-        else:
+        elif signal.price_change_1h < -0.005:
             direction = TradeDirection.BUY_NO
             entry_price = signal.current_price_no
+        else:
+            return None
 
         # Confidence based on volume spike magnitude
         confidence = 0.3

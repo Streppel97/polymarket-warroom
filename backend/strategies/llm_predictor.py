@@ -1,5 +1,6 @@
 """Swappable LLM backends for probability estimation with multi-run ensembling."""
 
+import asyncio
 import logging
 import re
 import time
@@ -11,8 +12,8 @@ from backend.prompts import LLM_SCANNER_SYSTEM, LLM_SCANNER_USER
 
 logger = logging.getLogger(__name__)
 
-# Number of runs for ensembling (trimmed mean drops highest and lowest)
-ENSEMBLE_RUNS = 3
+# Number of runs for ensembling — overridden by settings.llm_ensemble_runs at runtime
+ENSEMBLE_RUNS = 1
 
 
 class LLMPredictor(ABC):
@@ -25,17 +26,19 @@ class LLMPredictor(ABC):
     async def estimate_probability(self, market_context: dict) -> float | None:
         """Multi-run ensembled estimate with trimmed mean.
 
-        Runs ENSEMBLE_RUNS calls, drops the highest and lowest (if >=3 runs),
+        Runs ENSEMBLE_RUNS calls in parallel, drops the highest and lowest (if >=3 runs),
         and returns the mean of the remaining estimates.
         """
-        estimates = []
-        for i in range(ENSEMBLE_RUNS):
+        async def _safe_run(i: int) -> float | None:
             try:
-                est = await self._single_estimate(market_context)
-                if est is not None:
-                    estimates.append(est)
+                return await self._single_estimate(market_context)
             except Exception as e:
                 logger.error(f"Ensemble run {i+1} failed: {e}")
+                return None
+
+        n_runs = getattr(settings, "llm_ensemble_runs", ENSEMBLE_RUNS)
+        results = await asyncio.gather(*[_safe_run(i) for i in range(n_runs)])
+        estimates = [r for r in results if r is not None]
 
         if not estimates:
             return None
@@ -66,20 +69,26 @@ class LLMPredictor(ABC):
         )
 
     def _parse_probability(self, text: str) -> float | None:
-        """Extract probability from CoT response. Takes the last decimal number found."""
-        # Find all decimal numbers in the text
+        """Extract probability from CoT response.
+
+        Primary: look for 'PROBABILITY: 0.XX' marker on its own line.
+        Fallback: last 0.X decimal in the text (legacy behaviour).
+        """
+        # Primary: structured marker
+        m = re.search(r'PROBABILITY:\s*(0\.\d+)', text, re.IGNORECASE)
+        if m:
+            return max(0.01, min(0.99, float(m.group(1))))
+
+        # Fallback: last decimal number in the response
         matches = re.findall(r'\b0\.\d+\b', text)
         if matches:
-            prob = float(matches[-1])
-            return max(0.01, min(0.99, prob))
+            return max(0.01, min(0.99, float(matches[-1])))
 
-        # Try to find a plain number on the last line
-        lines = text.strip().split('\n')
-        for line in reversed(lines):
+        # Last resort: plain number on the last non-empty line
+        for line in reversed(text.strip().split('\n')):
             line = line.strip()
             try:
-                prob = float(line)
-                return max(0.01, min(0.99, prob))
+                return max(0.01, min(0.99, float(line)))
             except ValueError:
                 continue
 
@@ -102,7 +111,7 @@ class ClaudeLLMPredictor(LLMPredictor):
         try:
             client = self._get_client()
             response = await client.messages.create(
-                model="claude-sonnet-4-20250514",
+                model=getattr(settings, "llm_model", "claude-3-5-haiku-20241022"),
                 max_tokens=500,
                 # Use cache_control on system prompt — cached after first call,
                 # saves ~90% on input tokens for subsequent calls (5 min TTL)

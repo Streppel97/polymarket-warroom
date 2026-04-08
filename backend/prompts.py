@@ -102,8 +102,9 @@ CALIBRATION RULES:
 - When uncertain, anchor closer to the base rate, not to 0.5
 - Consider that markets are often efficient — large deviations from market price need strong evidence
 
-FORMAT: End your response with a line containing ONLY the probability number.
-Example last line: 0.72
+FORMAT: End your response with a line in exactly this format:
+PROBABILITY: 0.XX
+Example last line: PROBABILITY: 0.72
 """
 
 LLM_SCANNER_USER = """\

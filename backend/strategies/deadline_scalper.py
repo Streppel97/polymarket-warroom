@@ -10,12 +10,16 @@ from backend.models.trade import TradeDirection, TradeSignal
 
 logger = logging.getLogger(__name__)
 
-# Annualised vol → hourly vol per symbol
+# Default hourly vol per symbol (fallback when no price history available)
+# BTC real hourly vol is typically 1-2%; use 1.0% as conservative default
 HOURLY_VOL = {
-    "BTC": 0.008,   # ~0.8% per hour
-    "ETH": 0.010,
-    "SOL": 0.015,
+    "BTC": 0.010,
+    "ETH": 0.012,
+    "SOL": 0.018,
 }
+
+# Minimum price observations needed to compute dynamic vol
+_MIN_VOL_OBSERVATIONS = 4
 
 # Regex patterns
 _SYMBOL_RE = re.compile(
@@ -58,6 +62,27 @@ def _parse_strike(text: str) -> Optional[float]:
         if value < 10000:
             value *= 1000
     return value
+
+
+def _realized_hourly_vol(prices: list[float]) -> Optional[float]:
+    """Compute realized hourly vol from a list of recent spot prices.
+
+    Prices should be sampled at roughly equal intervals. Returns None if
+    there are fewer than _MIN_VOL_OBSERVATIONS observations.
+    """
+    if len(prices) < _MIN_VOL_OBSERVATIONS:
+        return None
+    log_returns = [
+        math.log(prices[i] / prices[i - 1])
+        for i in range(1, len(prices))
+        if prices[i - 1] > 0
+    ]
+    if not log_returns:
+        return None
+    n = len(log_returns)
+    mean_r = sum(log_returns) / n
+    variance = sum((r - mean_r) ** 2 for r in log_returns) / max(n - 1, 1)
+    return math.sqrt(variance)
 
 
 def _parse_direction(text: str) -> Optional[str]:
@@ -120,7 +145,15 @@ class DeadlineScalper:
             return None
 
         # 6. Fair probability (log-normal)
-        vol = HOURLY_VOL.get(symbol, 0.01)
+        # Prefer dynamic vol from recent price history; fall back to defaults
+        default_vol = HOURLY_VOL.get(symbol, 0.012)
+        price_history = getattr(self.price_cache, "history", {}).get(symbol)
+        dynamic_vol = _realized_hourly_vol(price_history) if price_history else None
+        vol = dynamic_vol if dynamic_vol is not None else default_vol
+        logger.debug(
+            f"[deadline_scalper] {symbol} vol={vol:.4f} "
+            f"({'dynamic' if dynamic_vol is not None else 'default'})"
+        )
         sigma = vol * math.sqrt(minutes_left / 60.0)
         if sigma <= 0:
             return None

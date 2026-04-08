@@ -3,8 +3,9 @@ import Dashboard from './components/Dashboard'
 import TradeHistory from './components/TradeHistory'
 import MarketScanner from './components/MarketScanner'
 import AgentStatus from './components/AgentStatus'
+import BacktestPanel from './components/BacktestPanel'
 
-type View = 'dashboard' | 'markets' | 'trades' | 'analytics'
+type View = 'dashboard' | 'markets' | 'trades' | 'analytics' | 'backtest'
 
 export default function App() {
   const [view, setView] = useState<View>('dashboard')
@@ -15,7 +16,7 @@ export default function App() {
       <nav className="bg-warroom-panel border-b border-warroom-border px-6 py-3 flex items-center gap-6">
         <h1 className="text-xl font-bold text-warroom-accent">POLYMARKET WAR ROOM</h1>
         <div className="flex gap-1 ml-8">
-          {(['dashboard', 'markets', 'trades', 'analytics'] as View[]).map((v) => (
+          {(['dashboard', 'markets', 'trades', 'analytics', 'backtest'] as View[]).map((v) => (
             <button
               key={v}
               onClick={() => setView(v)}
@@ -37,6 +38,7 @@ export default function App() {
         {view === 'markets' && <MarketScanner />}
         {view === 'trades' && <TradeHistory />}
         {view === 'analytics' && <AgentStatus />}
+        {view === 'backtest' && <BacktestPanel />}
       </main>
     </div>
   )

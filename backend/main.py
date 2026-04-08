@@ -5,11 +5,12 @@ import json
 import logging
 import os
 import re
+import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, Body
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -30,6 +31,7 @@ from backend.services.paper_trading import PaperTradingEngine
 from backend.services.polymarket_client import PolymarketClient
 from backend.services.portfolio_tracker import PortfolioTracker
 from backend.services.telegram import TelegramNotifier
+from backend.services.auto_improver import run_auto_improvement_cycle, load_audit_log
 
 logging.basicConfig(
     level=logging.INFO,
@@ -54,6 +56,36 @@ telegram: Optional[TelegramNotifier] = None
 
 # WebSocket connections
 ws_connections: set[WebSocket] = set()
+
+# Backtest run index (in-memory + persisted to data/backtest_runs.json)
+_BACKTEST_RUNS_FILE = os.path.join(
+    os.path.dirname(__file__), "..", "data", "backtest_runs.json"
+)
+_backtest_runs: dict[str, dict] = {}
+
+_BACKTEST_STRATEGIES = [
+    "current",
+    "fixed",
+    "edge_only",
+    "mean_reversion",
+    "category_specialist",
+]
+
+
+def _load_backtest_runs():
+    global _backtest_runs
+    try:
+        if os.path.isfile(_BACKTEST_RUNS_FILE):
+            with open(_BACKTEST_RUNS_FILE) as f:
+                _backtest_runs = json.load(f)
+    except Exception:
+        _backtest_runs = {}
+
+
+def _save_backtest_runs():
+    os.makedirs(os.path.dirname(_BACKTEST_RUNS_FILE), exist_ok=True)
+    with open(_BACKTEST_RUNS_FILE, "w") as f:
+        json.dump(_backtest_runs, f, indent=2)
 
 
 async def crypto_price_loop():
@@ -123,6 +155,14 @@ async def daily_report_loop():
                         if review:
                             await broadcast_ws("claude_review", review)
                             logger.info("Claude review generated and broadcast")
+
+                        # Run auto-improvement cycle with today's metrics as baseline
+                        baseline = {
+                            "brier_score": report.get("brier_score"),
+                            "profit_factor": report.get("profit_factor"),
+                            "win_rate": report.get("win_rate"),
+                        }
+                        await run_auto_improvement_cycle(live_baseline=baseline)
                     except Exception as e:
                         logger.error(f"Claude review error: {e}")
             except Exception as e:
@@ -154,6 +194,7 @@ async def lifespan(app: FastAPI):
 
     # Initialize database
     await init_db()
+    _load_backtest_runs()
 
     # Initialize components
     client = PolymarketClient(api_key=settings.polymarket_api_key)
@@ -384,6 +425,220 @@ async def get_review(date: str):
         return JSONResponse(status_code=404, content={"error": f"No review found for {date}"})
     with open(filepath) as f:
         return json.load(f)
+
+
+@app.get("/api/backtest/strategies")
+async def list_backtest_strategies():
+    """List available backtest strategy names."""
+    return _BACKTEST_STRATEGIES
+
+
+@app.get("/api/backtest/runs")
+async def list_backtest_runs():
+    """List all backtest runs with status and summary metrics."""
+    runs = list(_backtest_runs.values())
+    runs.sort(key=lambda r: r.get("started_at", ""), reverse=True)
+    return runs
+
+
+@app.get("/api/backtest/runs/{run_id}")
+async def get_backtest_run(run_id: str):
+    """Get full result for a specific backtest run."""
+    run = _backtest_runs.get(run_id)
+    if not run:
+        return JSONResponse(status_code=404, content={"error": f"Run {run_id!r} not found"})
+    return run
+
+
+@app.post("/api/backtest/run")
+async def start_backtest_run(
+    strategy: str = Body(...),
+    days: int = Body(90),
+    capital: float = Body(1000.0),
+):
+    """Queue a backtest run. Executes in background; poll /api/backtest/runs/{id} for status."""
+    if strategy not in _BACKTEST_STRATEGIES:
+        return JSONResponse(
+            status_code=400,
+            content={"error": f"Unknown strategy. Choose from: {_BACKTEST_STRATEGIES}"},
+        )
+    if not (7 <= days <= 365):
+        return JSONResponse(status_code=400, content={"error": "days must be 7–365"})
+    if not (100.0 <= capital <= 100000.0):
+        return JSONResponse(status_code=400, content={"error": "capital must be 100–100000"})
+
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + "_" + strategy
+    run_record = {
+        "run_id": run_id,
+        "strategy": strategy,
+        "days": days,
+        "capital": capital,
+        "status": "queued",
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "completed_at": None,
+        "summary": None,
+        "error": None,
+    }
+    _backtest_runs[run_id] = run_record
+    _save_backtest_runs()
+
+    asyncio.create_task(_run_backtest_task(run_id, strategy, days, capital))
+    return {"run_id": run_id, "status": "queued"}
+
+
+@app.post("/api/backtest/compare")
+async def compare_backtest_runs(
+    strategy_a: str = Body(...),
+    strategy_b: str = Body(...),
+    days: int = Body(90),
+    capital: float = Body(1000.0),
+):
+    """Run two strategies over the same period and return delta metrics."""
+    for s in (strategy_a, strategy_b):
+        if s not in _BACKTEST_STRATEGIES:
+            return JSONResponse(
+                status_code=400,
+                content={"error": f"Unknown strategy {s!r}. Choose from: {_BACKTEST_STRATEGIES}"},
+            )
+
+    run_id_a = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + f"_{strategy_a}_cmp"
+    run_id_b = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + f"_{strategy_b}_cmp"
+
+    for rid, strat in [(run_id_a, strategy_a), (run_id_b, strategy_b)]:
+        _backtest_runs[rid] = {
+            "run_id": rid,
+            "strategy": strat,
+            "days": days,
+            "capital": capital,
+            "status": "queued",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "completed_at": None,
+            "summary": None,
+            "error": None,
+        }
+    _save_backtest_runs()
+
+    asyncio.create_task(_run_backtest_compare_task(run_id_a, run_id_b, strategy_a, strategy_b, days, capital))
+    return {"run_id_a": run_id_a, "run_id_b": run_id_b, "status": "queued"}
+
+
+async def _run_backtest_task(run_id: str, strategy: str, days: int, capital: float):
+    """Background task: execute one backtest run and store result."""
+    _backtest_runs[run_id]["status"] = "running"
+    _save_backtest_runs()
+    try:
+        summary = await asyncio.get_event_loop().run_in_executor(
+            None, _execute_backtest, strategy, days, capital
+        )
+        _backtest_runs[run_id].update({
+            "status": "complete",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "summary": summary,
+        })
+    except Exception as e:
+        logger.error(f"Backtest run {run_id} failed: {e}")
+        _backtest_runs[run_id].update({
+            "status": "failed",
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "error": str(e),
+        })
+    _save_backtest_runs()
+
+
+async def _run_backtest_compare_task(
+    run_id_a: str, run_id_b: str,
+    strategy_a: str, strategy_b: str,
+    days: int, capital: float
+):
+    """Background task: execute two backtest runs in parallel for comparison."""
+    _backtest_runs[run_id_a]["status"] = "running"
+    _backtest_runs[run_id_b]["status"] = "running"
+    _save_backtest_runs()
+
+    loop = asyncio.get_event_loop()
+    results = await asyncio.gather(
+        loop.run_in_executor(None, _execute_backtest, strategy_a, days, capital),
+        loop.run_in_executor(None, _execute_backtest, strategy_b, days, capital),
+        return_exceptions=True,
+    )
+    now = datetime.now(timezone.utc).isoformat()
+    for run_id, result in zip([run_id_a, run_id_b], results):
+        if isinstance(result, Exception):
+            _backtest_runs[run_id].update({"status": "failed", "completed_at": now, "error": str(result)})
+        else:
+            _backtest_runs[run_id].update({"status": "complete", "completed_at": now, "summary": result})
+    _save_backtest_runs()
+
+
+def _execute_backtest(strategy: str, days: int, capital: float) -> dict:
+    """Synchronous backtest execution (runs in thread pool)."""
+    from datetime import timedelta
+    from bot.backtest.engine import BacktestEngine
+    from bot.backtest.metrics import MetricsCollector
+    from bot.backtest.strategies import (
+        CurrentStrategy, FixedStrategy, EdgeOnlyStrategy,
+        MeanReversionBT, CategorySpecialistStrategy,
+    )
+
+    strategy_map = {
+        "current": CurrentStrategy,
+        "fixed": FixedStrategy,
+        "edge_only": EdgeOnlyStrategy,
+        "mean_reversion": MeanReversionBT,
+        "category_specialist": CategorySpecialistStrategy,
+    }
+
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=days)
+
+    strat_cls = strategy_map[strategy]
+    engine = BacktestEngine(
+        strategy=strat_cls(),
+        initial_capital=capital,
+        max_position_pct=settings.max_position_pct,
+        max_entry_price=settings.max_entry_price,
+        start_date=start,
+        end_date=end,
+    )
+    result = engine.run()
+    m = MetricsCollector(result)
+
+    return {
+        "strategy": strategy,
+        "days": days,
+        "capital": capital,
+        "total_trades": result.total_trades,
+        "win_rate": round(m.win_rate(), 4),
+        "roi": round(m.roi(), 4),
+        "profit_factor": round(m.profit_factor(), 4),
+        "sharpe": round(m.sharpe_ratio(), 4),
+        "max_drawdown": round(m.max_drawdown(), 4),
+        "total_pnl": round(result.final_capital - capital, 2),
+        "final_capital": round(result.final_capital, 2),
+        "brier_score": round(m.brier_score(), 4) if hasattr(m, "brier_score") else None,
+    }
+
+
+@app.get("/api/improvements")
+async def get_auto_improvements():
+    """Get the auto-improvement audit log (applied config changes)."""
+    return list(reversed(load_audit_log()))
+
+
+@app.get("/api/improvement-queue")
+async def get_improvement_queue():
+    """Get the pending improvement queue from Claude recommendations."""
+    try:
+        queue_file = os.path.join(
+            os.path.dirname(__file__), "..", "data", "improvement_queue.json"
+        )
+        if os.path.isfile(queue_file):
+            with open(queue_file) as f:
+                queue = json.load(f)
+            return list(reversed(queue))
+    except Exception:
+        pass
+    return []
 
 
 @app.get("/api/crypto-prices")

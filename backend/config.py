@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     min_liquidity: float = 5000.0
     min_volume_24h: float = 1000.0
     max_spread: float = 0.05
+    # How many top-scoring markets to keep per scan cycle
+    scanner_signal_limit: int = 100
 
     # Server
     api_host: str = "0.0.0.0"
@@ -52,6 +54,14 @@ class Settings(BaseSettings):
     llm_strategy_enabled: bool = False
     llm_calibration_offset: float = 0.1
     llm_predictor_backend: str = "claude"  # "claude" or "ollama"
+    # Model to use for probability estimation.
+    # claude-3-5-haiku-20241022  → cheap, ~$0.001/call  (default)
+    # claude-sonnet-4-20250514   → accurate, ~$0.004/call
+    llm_model: str = "claude-haiku-4-5-20251001"
+    # How many LLM calls to ensemble per market (trimmed mean). 1 = cheapest, 3 = most accurate.
+    llm_ensemble_runs: int = 1
+    # How long (seconds) to cache LLM predictions per market. 1800 = 30 min.
+    llm_cache_ttl: int = 1800
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen3:8b"
 
@@ -69,7 +79,11 @@ class Settings(BaseSettings):
     # Max confidence score allowed — clamp all strategies to this ceiling
     max_confidence_cap: float = 0.70
 
-    model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
+    model_config = {
+        "env_file": str(__import__("pathlib").Path(__file__).parent.parent / ".env"),
+        "env_file_encoding": "utf-8",
+        "env_ignore_empty": True,
+    }
 
 
 settings = Settings()

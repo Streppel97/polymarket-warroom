@@ -92,7 +92,7 @@ class ScannerAgent:
                 continue
 
             signal = self._evaluate_market(market)
-            if signal and signal.signal_strength > 0.3:
+            if signal and signal.signal_strength > 0.1:
                 signals.append(signal)
 
             # Track price history
@@ -100,7 +100,7 @@ class ScannerAgent:
 
         # Sort by signal strength descending
         signals.sort(key=lambda s: s.signal_strength, reverse=True)
-        self._signals = signals[:50]  # Keep top 50
+        self._signals = signals[:settings.scanner_signal_limit]
 
         logger.info(
             f"Scan #{self._scan_count}: {len(markets)} markets scanned, "
@@ -186,7 +186,16 @@ class ScannerAgent:
         return True
 
     def _evaluate_market(self, market: Market) -> Optional[MarketSignal]:
-        """Score a market and produce a signal if it looks interesting."""
+        """Score a market and produce a signal if it looks interesting.
+
+        Scoring components (max 1.0):
+          0.25 — raw 24h volume (top-traded markets are most liquid/relevant)
+          0.20 — volume/liquidity ratio (unusual activity vs pool size)
+          0.20 — 1h price momentum (something is moving)
+          0.15 — price near 50/50 (highest uncertainty = most edge potential)
+          0.10 — tight spread (cheaper to trade)
+          0.10 — deep liquidity >$100k (safer fills)
+        """
         score = 0.0
         direction = "YES"
         reasons = []
@@ -197,47 +206,72 @@ class ScannerAgent:
         change_6h = price_changes.get("6h", 0.0)
         change_24h = price_changes.get("24h", 0.0)
 
-        # Strong momentum
-        if abs(change_1h) > 0.03:
-            score += 0.3
-            direction = "YES" if change_1h > 0 else "NO"
-            reasons.append(f"Strong 1h momentum: {change_1h:+.1%}")
+        # Raw 24h volume — top markets by absolute trading activity get priority
+        if market.volume_24h >= 100_000:
+            score += 0.25
+            reasons.append(f"High volume: ${market.volume_24h:,.0f}")
+        elif market.volume_24h >= 20_000:
+            score += 0.15
+            reasons.append(f"Moderate volume: ${market.volume_24h:,.0f}")
+        elif market.volume_24h >= 5_000:
+            score += 0.05
+            reasons.append(f"Low volume: ${market.volume_24h:,.0f}")
 
-        # Volume relative to liquidity (high activity)
+        # Volume relative to liquidity (unusual spike in activity)
         if market.liquidity > 0:
             vol_liq_ratio = market.volume_24h / market.liquidity
-            if vol_liq_ratio > 0.5:
-                score += 0.2
-                reasons.append(f"High volume/liquidity ratio: {vol_liq_ratio:.2f}")
+            if vol_liq_ratio > 2.0:
+                score += 0.20
+                reasons.append(f"Volume spike: {vol_liq_ratio:.1f}x liquidity")
+            elif vol_liq_ratio > 0.5:
+                score += 0.10
+                reasons.append(f"Active volume ratio: {vol_liq_ratio:.2f}")
 
-        # Tight spread is favorable
-        if market.spread < 0.02:
-            score += 0.1
+        # 1h price momentum — something is happening right now
+        if abs(change_1h) > 0.05:
+            score += 0.20
+            direction = "YES" if change_1h > 0 else "NO"
+            reasons.append(f"Strong 1h move: {change_1h:+.1%}")
+        elif abs(change_1h) > 0.02:
+            score += 0.10
+            direction = "YES" if change_1h > 0 else "NO"
+            reasons.append(f"1h momentum: {change_1h:+.1%}")
+
+        # Price near 50/50 — maximum uncertainty = best edge potential
+        mid_distance = abs(market.outcome_yes_price - 0.5)
+        if mid_distance < 0.1:
+            score += 0.15
+            reasons.append("Price near 50/50")
+        elif mid_distance < 0.2:
+            score += 0.08
+            reasons.append(f"Price at {market.outcome_yes_price:.2f}")
+
+        # Tight spread — cheaper to enter and exit
+        if market.spread < 0.01:
+            score += 0.10
+            reasons.append(f"Very tight spread: {market.spread:.3f}")
+        elif market.spread < 0.03:
+            score += 0.05
             reasons.append(f"Tight spread: {market.spread:.3f}")
 
-        # Mid-range prices have more room to move
-        mid_distance = abs(market.outcome_yes_price - 0.5)
-        if mid_distance < 0.2:
-            score += 0.15
-            reasons.append("Price near 50/50 — high uncertainty")
-
-        # High liquidity markets are safer
-        if market.liquidity > 50000:
-            score += 0.1
+        # Deep liquidity — reduces slippage risk
+        if market.liquidity > 100_000:
+            score += 0.10
             reasons.append(f"Deep liquidity: ${market.liquidity:,.0f}")
+        elif market.liquidity > 50_000:
+            score += 0.05
+            reasons.append(f"Good liquidity: ${market.liquidity:,.0f}")
 
-        # Time to resolution — more time = more opportunity
+        # Time to resolution
         if market.resolution_date:
             now = datetime.now(timezone.utc)
             resolution = market.resolution_date
             if resolution.tzinfo is None:
                 resolution = resolution.replace(tzinfo=timezone.utc)
             days_left = (resolution - now).total_seconds() / 86400
-            if days_left > 7:
-                score += 0.1
-                reasons.append(f"{days_left:.0f} days to resolution")
             time_to_res = resolution - now
         else:
+            days_left = 30
             time_to_res = timedelta(days=30)
 
         score = min(score, 1.0)
@@ -245,10 +279,14 @@ class ScannerAgent:
         if not reasons:
             return None
 
-        # Determine direction based on momentum
-        if market.outcome_yes_price < 0.4 and change_1h > 0:
+        # Refine direction from momentum context
+        if change_1h > 0.02:
             direction = "YES"
-        elif market.outcome_yes_price > 0.6 and change_1h < 0:
+        elif change_1h < -0.02:
+            direction = "NO"
+        elif market.outcome_yes_price < 0.4:
+            direction = "YES"  # underdog, more upside
+        else:
             direction = "NO"
 
         return MarketSignal(

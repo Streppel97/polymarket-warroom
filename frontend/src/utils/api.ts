@@ -32,6 +32,21 @@ export const api = {
   getDailyReport: (date?: string) =>
     request<DailyReport>(`/report/daily${date ? `?date=${date}` : ''}`),
   getErrors: (limit = 50) => request<any[]>(`/errors?limit=${limit}`),
+
+  // Backtest
+  getBacktestStrategies: () => request<string[]>('/backtest/strategies'),
+  listBacktestRuns: () => request<BacktestRun[]>('/backtest/runs'),
+  getBacktestRun: (runId: string) => request<BacktestRun>(`/backtest/runs/${runId}`),
+  startBacktestRun: (strategy: string, days: number, capital: number) =>
+    request<{ run_id: string; status: string }>('/backtest/run', {
+      method: 'POST',
+      body: JSON.stringify({ strategy, days, capital }),
+    }),
+  compareBacktestRuns: (strategy_a: string, strategy_b: string, days: number, capital: number) =>
+    request<{ run_id_a: string; run_id_b: string; status: string }>('/backtest/compare', {
+      method: 'POST',
+      body: JSON.stringify({ strategy_a, strategy_b, days, capital }),
+    }),
 }
 
 // Types
@@ -161,6 +176,33 @@ export interface SnapshotData {
   cash: number
   positions_value: number
   timestamp: string
+}
+
+export interface BacktestSummary {
+  strategy: string
+  days: number
+  capital: number
+  total_trades: number
+  win_rate: number
+  roi: number
+  profit_factor: number
+  sharpe: number
+  max_drawdown: number
+  total_pnl: number
+  final_capital: number
+  brier_score: number | null
+}
+
+export interface BacktestRun {
+  run_id: string
+  strategy: string
+  days: number
+  capital: number
+  status: 'queued' | 'running' | 'complete' | 'failed'
+  started_at: string
+  completed_at: string | null
+  summary: BacktestSummary | null
+  error: string | null
 }
 
 export interface MarketData {
