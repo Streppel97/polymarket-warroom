@@ -76,9 +76,7 @@ class MomentumStrategy:
 
         # Expected value
         win_prob = confidence
-        win_amount = target - entry_price
-        loss_amount = entry_price - stop_loss
-        ev = (win_prob * win_amount) - ((1 - win_prob) * loss_amount)
+        ev = (win_prob * abs(target - entry_price)) - ((1 - win_prob) * abs(stop_loss - entry_price))
 
         reasons = []
         reasons.append(f"1h momentum: {change_1h:+.1%}")

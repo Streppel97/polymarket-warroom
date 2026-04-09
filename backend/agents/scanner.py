@@ -12,6 +12,7 @@ from backend.config import settings
 from backend.db.database import PriceHistoryRow, async_session
 from backend.models.market import Market, MarketSignal
 from backend.services.polymarket_client import PolymarketClient
+from backend.services.whale_tracker import whale_tracker
 
 logger = logging.getLogger(__name__)
 
@@ -273,6 +274,21 @@ class ScannerAgent:
         else:
             days_left = 30
             time_to_res = timedelta(days=30)
+
+        # Whale signal — smart money agreement bonus
+        if getattr(settings, "whale_tracking_enabled", False):
+            whale = whale_tracker.get_signal(market.id)
+            if whale and whale.conviction_score >= 0.60 and whale.whale_count >= 2:
+                score += 0.10
+                tier_note = ""
+                if whale.legendary_count:
+                    tier_note = f", {whale.legendary_count} legendary"
+                elif whale.elite_count:
+                    tier_note = f", {whale.elite_count} elite"
+                reasons.append(
+                    f"Whale signal: {whale.whale_count} whales→{whale.direction} "
+                    f"(conviction={whale.conviction_score:.0%}{tier_note})"
+                )
 
         score = min(score, 1.0)
 

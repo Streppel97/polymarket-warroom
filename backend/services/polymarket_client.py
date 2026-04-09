@@ -202,7 +202,67 @@ class PolymarketClient:
             return float(data["mid"])
         return None
 
-    # ---- Live Trading (interface only, requires wallet auth) ----
+    # ---- Live Trading via py-clob-client ----
+
+    def _get_clob_client(self):
+        """Lazily initialize the official py-clob-client ClobClient."""
+        if hasattr(self, "_clob_client") and self._clob_client is not None:
+            return self._clob_client
+        try:
+            from py_clob_client.client import ClobClient
+            from backend.config import settings
+            if not settings.polymarket_wallet_private_key:
+                raise ValueError("POLYMARKET_WALLET_PRIVATE_KEY not set")
+            self._clob_client = ClobClient(
+                host="https://clob.polymarket.com",
+                key=settings.polymarket_wallet_private_key,
+                chain_id=137,
+                signature_type=1,  # L2 API key auth
+                funder=settings.polymarket_api_key,
+            )
+            logger.info("ClobClient initialized (L2 auth)")
+        except Exception as e:
+            logger.error(f"ClobClient initialization failed: {e}")
+            self._clob_client = None
+        return self._clob_client
+
+    async def place_order_clob(
+        self,
+        token_id: str,
+        side: str,      # "BUY" or "SELL"
+        amount_usdc: float,
+        price: float,
+    ) -> dict:
+        """Place a market order using py-clob-client (official Polymarket client).
+
+        Returns dict with success, orderID, and fill details.
+        Raises on failure so caller can log and halt.
+        """
+        import asyncio
+        from py_clob_client.clob_types import MarketOrderArgs, Side
+
+        clob = self._get_clob_client()
+        if clob is None:
+            raise RuntimeError("ClobClient not available — check wallet private key config")
+
+        clob_side = Side.BUY if side.upper() == "BUY" else Side.SELL
+
+        def _place():
+            order = clob.create_market_order(
+                MarketOrderArgs(
+                    token_id=token_id,
+                    amount=amount_usdc,
+                    side=clob_side,
+                    price=price,
+                )
+            )
+            return clob.post_order(order)
+
+        # Run blocking py-clob-client call in executor thread
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(None, _place)
+        logger.info(f"CLOB order placed: {side} {token_id} ${amount_usdc:.2f} @ {price:.4f} → {result}")
+        return result
 
     async def place_order(
         self,

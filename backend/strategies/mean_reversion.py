@@ -85,7 +85,7 @@ class MeanReversionStrategy:
 
         # Expected value
         win_prob = confidence
-        ev = (win_prob * (target - entry_price)) - ((1 - win_prob) * (entry_price - stop_loss))
+        ev = (win_prob * abs(target - entry_price)) - ((1 - win_prob) * abs(stop_loss - entry_price))
 
         reasons = [
             f"Mean reversion: 1h change {change_1h:+.1%}",

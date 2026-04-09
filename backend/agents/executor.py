@@ -80,22 +80,27 @@ class ExecutorAgent:
         if not market_signals:
             return cycle_results
 
-        # Step 2: Analyze
-        self._log("analyst", f"Analyzing {len(market_signals)} market signals...")
-        trade_signals = await self.analyst.analyze(market_signals)
+        # Pre-check: skip analysis entirely if already at max exposure (saves LLM API calls)
+        current_prices = {ms.market_id: ms.current_price_yes for ms in market_signals}
+        portfolio_value = self.paper_engine.get_total_value(current_prices)
+        positions_value = self.paper_engine.get_positions_value(current_prices)
+        current_exposure = positions_value / portfolio_value if portfolio_value > 0 else 0
+        if current_exposure >= settings.max_exposure_pct:
+            self._log(
+                "risk",
+                f"Skipping analysis — at max exposure ({current_exposure:.1%})",
+            )
+            # Still run scalp/SL/TP checks below
+            trade_signals = []
+        else:
+            # Step 2: Analyze
+            self._log("analyst", f"Analyzing {len(market_signals)} market signals...")
+            trade_signals = await self.analyst.analyze(market_signals)
         self._log("analyst", f"{len(trade_signals)} trade signals generated")
-
-        if not trade_signals:
-            return cycle_results
-
-        # Step 3: Risk check + execute
-        current_prices = {
-            ms.market_id: ms.current_price_yes for ms in market_signals
-        }
 
         traded_this_cycle: set[str] = set()
 
-        for signal in trade_signals[:5]:  # Top 5 signals per cycle
+        for signal in trade_signals[:5]:  # Step 3: Risk check + execute (top 5 per cycle)
             # Hard guard: one trade per market per cycle, no matter what
             if signal.market_id in traded_this_cycle:
                 self._log("risk", f"SKIPPED duplicate market this cycle: {signal.market_id}")
@@ -315,10 +320,41 @@ class ExecutorAgent:
                 }
 
         elif settings.trading_mode == TradingMode.LIVE:
-            # Live trading — limit orders only
-            self._log("executor", f"LIVE order would be placed: {signal.market_id}")
-            # TODO: implement CLOB order placement with wallet auth
-            return None
+            # Live trading — place real order via py-clob-client
+            try:
+                from backend.models.trade import TradeDirection
+                # Determine token_id: for YES orders use condition_id, NO uses the paired token
+                # The market's condition_id is stored in signal.market_id for now
+                token_id = signal.market_id  # TODO: map to actual YES/NO token_id from CLOB
+                side = "BUY"  # We always buy (YES or NO shares)
+                result = await self.client.place_order_clob(
+                    token_id=token_id,
+                    side=side,
+                    amount_usdc=signal.position_size_suggestion,
+                    price=signal.entry_price,
+                )
+                order_id = result.get("orderID", result.get("id", "unknown"))
+                confirmed_by = " + ".join(signal.confirming_strategies) if signal.confirming_strategies else signal.strategy
+                self._log(
+                    "executor",
+                    f"LIVE BUY: {signal.direction.value} {signal.market_id} "
+                    f"@ {signal.entry_price:.4f}, ${signal.position_size_suggestion:.2f} "
+                    f"[{confirmed_by}] orderID={order_id}"
+                )
+                return {
+                    "action": "buy",
+                    "order_id": order_id,
+                    "market_id": signal.market_id,
+                    "direction": signal.direction.value,
+                    "price": signal.entry_price,
+                    "amount": signal.position_size_suggestion,
+                    "strategy": signal.strategy,
+                    "mode": "live",
+                }
+            except Exception as e:
+                logger.error(f"LIVE order failed for {signal.market_id}: {e}")
+                self.risk_manager.record_api_error()
+                return None
 
         return None
 

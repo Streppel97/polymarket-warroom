@@ -10,6 +10,16 @@ from statistics import mean
 from backend.config import settings
 from backend.prompts import LLM_SCANNER_SYSTEM, LLM_SCANNER_USER
 
+def _get_system_prompt() -> str:
+    """Build system prompt with session context if available."""
+    try:
+        from backend.services.session_memory import session_memory
+        ctx = session_memory.context
+        session_text = ctx.to_prompt_text() if ctx else ""
+    except Exception:
+        session_text = ""
+    return LLM_SCANNER_SYSTEM.format(session_context=session_text)
+
 logger = logging.getLogger(__name__)
 
 # Number of runs for ensembling — overridden by settings.llm_ensemble_runs at runtime
@@ -111,13 +121,11 @@ class ClaudeLLMPredictor(LLMPredictor):
         try:
             client = self._get_client()
             response = await client.messages.create(
-                model=getattr(settings, "llm_model", "claude-3-5-haiku-20241022"),
+                model=getattr(settings, "llm_model", "claude-haiku-4-5-20251001"),
                 max_tokens=500,
-                # Use cache_control on system prompt — cached after first call,
-                # saves ~90% on input tokens for subsequent calls (5 min TTL)
                 system=[{
                     "type": "text",
-                    "text": LLM_SCANNER_SYSTEM,
+                    "text": _get_system_prompt(),
                     "cache_control": {"type": "ephemeral"},
                 }],
                 messages=[{"role": "user", "content": self._build_user_prompt(market_context)}],
@@ -143,7 +151,7 @@ class OllamaLLMPredictor(LLMPredictor):
             payload = {
                 "model": self.model,
                 "messages": [
-                    {"role": "system", "content": LLM_SCANNER_SYSTEM},
+                    {"role": "system", "content": _get_system_prompt()},
                     {"role": "user", "content": self._build_user_prompt(market_context)},
                 ],
                 "stream": False,

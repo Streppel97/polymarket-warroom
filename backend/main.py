@@ -32,6 +32,8 @@ from backend.services.polymarket_client import PolymarketClient
 from backend.services.portfolio_tracker import PortfolioTracker
 from backend.services.telegram import TelegramNotifier
 from backend.services.auto_improver import run_auto_improvement_cycle, load_audit_log
+from backend.services.session_memory import session_memory
+from backend.services.whale_tracker import whale_tracker
 
 logging.basicConfig(
     level=logging.INFO,
@@ -51,6 +53,7 @@ pipeline_task: Optional[asyncio.Task] = None
 snapshot_task: Optional[asyncio.Task] = None
 report_task: Optional[asyncio.Task] = None
 crypto_price_task: Optional[asyncio.Task] = None
+whale_task: Optional[asyncio.Task] = None
 _last_daily_report: Optional[dict] = None
 telegram: Optional[TelegramNotifier] = None
 
@@ -98,6 +101,17 @@ async def crypto_price_loop():
         await asyncio.sleep(30)
 
 
+async def whale_tracker_loop():
+    """Refresh whale signals on a configurable interval (default 30 min)."""
+    interval = getattr(settings, "whale_refresh_minutes", 30) * 60
+    while True:
+        try:
+            await whale_tracker.refresh()
+        except Exception as e:
+            logger.error(f"Whale tracker error: {e}")
+        await asyncio.sleep(interval)
+
+
 async def snapshot_loop():
     """Take portfolio snapshots every 60 seconds."""
     while True:
@@ -140,6 +154,12 @@ async def daily_report_loop():
                         logger.info(f"Bucket metrics exported: brier_rolling={metrics.get('overall', {}).get('brier_score_rolling_200')}")
                 except Exception as e:
                     logger.error(f"Metrics export error: {e}")
+
+                # Store daily pattern summary for next session's memory injection
+                try:
+                    await session_memory.store_daily_patterns(report)
+                except Exception as e:
+                    logger.error(f"Session memory pattern store error: {e}")
 
                 # Send Telegram daily summary
                 if telegram:
@@ -190,11 +210,17 @@ async def broadcast_ws(event_type: str, data: dict):
 async def lifespan(app: FastAPI):
     """Application startup and shutdown."""
     global client, paper_engine, scanner, analyst, risk_manager, executor
-    global portfolio_tracker, pipeline_task, snapshot_task, report_task, crypto_price_task, telegram
+    global portfolio_tracker, pipeline_task, snapshot_task, report_task, crypto_price_task, telegram, whale_task
 
     # Initialize database
     await init_db()
     _load_backtest_runs()
+
+    # Load session memory (Brier trend, category stats, Ruflo patterns)
+    try:
+        await session_memory.load()
+    except Exception as e:
+        logger.warning(f"Session memory load failed (non-fatal): {e}")
 
     # Initialize components
     client = PolymarketClient(api_key=settings.polymarket_api_key)
@@ -240,6 +266,9 @@ async def lifespan(app: FastAPI):
         snapshot_task = asyncio.create_task(snapshot_loop())
         report_task = asyncio.create_task(daily_report_loop())
         crypto_price_task = asyncio.create_task(crypto_price_loop())
+        if getattr(settings, "whale_tracking_enabled", False):
+            whale_task = asyncio.create_task(whale_tracker_loop())
+            logger.info("Whale tracker started")
         logger.info(f"Pipeline started in {settings.trading_mode.value} mode")
 
     yield
@@ -254,6 +283,8 @@ async def lifespan(app: FastAPI):
         report_task.cancel()
     if crypto_price_task:
         crypto_price_task.cancel()
+    if whale_task:
+        whale_task.cancel()
     if client:
         await client.close()
 
@@ -295,13 +326,20 @@ async def get_status():
 
 @app.get("/api/portfolio")
 async def get_portfolio():
-    """Get current portfolio state."""
+    """Get current portfolio state with fresh prices for all open positions."""
     prices = {ms.market_id: ms.current_price_yes for ms in (scanner.latest_signals if scanner else [])}
-    # Also add prices from open trades
-    if paper_engine:
+    # Fetch fresh price from API for positions not covered by the last scanner run
+    if paper_engine and client:
         for t in paper_engine.open_trades:
             if t.market_id not in prices:
-                prices[t.market_id] = t.entry_price
+                try:
+                    market = await client.get_market(t.market_id)
+                    if market:
+                        prices[t.market_id] = market.outcome_yes_price
+                    else:
+                        prices[t.market_id] = t.entry_price
+                except Exception:
+                    prices[t.market_id] = t.entry_price
     portfolio = await portfolio_tracker.get_portfolio(prices)
     return portfolio.model_dump(mode="json")
 
@@ -373,6 +411,14 @@ async def get_daily_report(date: Optional[str] = None):
     report = await generate_daily_report()
     _last_daily_report = report
     return report
+
+
+@app.get("/api/live-gate")
+async def get_live_gate():
+    """Return the status of the 3-gate live trading unlock system."""
+    if not risk_manager:
+        return {"error": "Risk manager not initialized"}
+    return await risk_manager.get_live_gate_status()
 
 
 @app.get("/api/reports")

@@ -26,6 +26,13 @@ reviews/
 # Keep reports/diagnosis.md and backtest structure tracked
 !reports/
 
+# Runtime state
+.swarm/
+data/backtest.db
+data/improvement_queue.json
+data/auto_improvements.json
+data/backtest_runs.json
+
 # IDE
 .vscode/
 .idea/

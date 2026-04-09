@@ -12,3 +12,9 @@ textual>=0.44.0
 rich>=13.7.0
 python-dotenv>=1.0.0
 anthropic>=0.40.0
+py-clob-client>=0.24.0
+simplemem>=0.1.0
+openfactverification-kongzii>=0.6.0
+# Goose (block/goose): install separately via: pipx install goose-ai
+#   then start server with: goosed --port 3000 --with-builtin developer
+#   enable in .env with: GOOSE_ENABLED=true

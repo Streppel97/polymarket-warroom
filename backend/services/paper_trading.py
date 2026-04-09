@@ -77,6 +77,12 @@ class PaperTradingEngine:
         fill_price = current_price * (1 + slippage)
         fill_price = min(fill_price, 0.99)  # Cap at 0.99
 
+        # Hard clamp — prediction market prices must be in (0, 1)
+        if stop_loss is not None:
+            stop_loss = max(0.01, min(0.99, stop_loss))
+        if target_price is not None:
+            target_price = max(0.01, min(0.99, target_price))
+
         trade = Trade(
             market_id=market_id,
             question=question,

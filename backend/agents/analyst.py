@@ -6,7 +6,7 @@ from typing import Optional
 from backend.config import settings
 from backend.models.market import MarketSignal
 
-from backend.models.trade import TradeSignal
+from backend.models.trade import TradeSignal, TradeDirection
 from backend.services.crypto_price import crypto_price_cache
 from backend.strategies.deadline_scalper import DeadlineScalper
 from backend.strategies.edge_detector import EdgeDetector
@@ -38,23 +38,32 @@ class AnalystAgent:
 
         # Optional LLM strategy (only if enabled and API key present)
         self.llm_strategy = None
-        if settings.llm_strategy_enabled and settings.anthropic_api_key:
-            try:
-                from backend.strategies.llm_predictor import ClaudeLLMPredictor, OllamaLLMPredictor
-                from backend.strategies.llm_strategy import LLMStrategy
+        self.llm_swarm = None
+        if settings.anthropic_api_key:
+            if getattr(settings, "swarm_enabled", False):
+                try:
+                    from backend.strategies.llm_swarm import LLMSwarm
+                    self.llm_swarm = LLMSwarm()
+                    logger.info("Multi-agent swarm enabled (3 role agents)")
+                except Exception as e:
+                    logger.error(f"Failed to initialize LLM swarm: {e}")
+            elif settings.llm_strategy_enabled:
+                try:
+                    from backend.strategies.llm_predictor import ClaudeLLMPredictor, OllamaLLMPredictor
+                    from backend.strategies.llm_strategy import LLMStrategy
 
-                if settings.llm_predictor_backend == "ollama":
-                    predictor = OllamaLLMPredictor()
-                else:
-                    predictor = ClaudeLLMPredictor()
+                    if settings.llm_predictor_backend == "ollama":
+                        predictor = OllamaLLMPredictor()
+                    else:
+                        predictor = ClaudeLLMPredictor()
 
-                self.llm_strategy = LLMStrategy(
-                    predictor=predictor,
-                    calibration_offset=settings.llm_calibration_offset,
-                )
-                logger.info(f"LLM strategy enabled (backend: {settings.llm_predictor_backend})")
-            except Exception as e:
-                logger.error(f"Failed to initialize LLM strategy: {e}")
+                    self.llm_strategy = LLMStrategy(
+                        predictor=predictor,
+                        calibration_offset=settings.llm_calibration_offset,
+                    )
+                    logger.info(f"LLM strategy enabled (backend: {settings.llm_predictor_backend})")
+                except Exception as e:
+                    logger.error(f"Failed to initialize LLM strategy: {e}")
 
     @property
     def latest_signals(self) -> list[TradeSignal]:
@@ -73,7 +82,10 @@ class AnalystAgent:
         llm_evals_this_cycle = 0
 
         for ms in market_signals:
-            allow_llm = self.llm_strategy is not None and llm_evals_this_cycle < LLM_EVAL_LIMIT
+            allow_llm = (
+                (self.llm_strategy is not None or self.llm_swarm is not None)
+                and llm_evals_this_cycle < LLM_EVAL_LIMIT
+            )
             signals = await self._evaluate_with_all_strategies(ms, allow_llm=allow_llm)
             if allow_llm and signals:
                 llm_evals_this_cycle += 1
@@ -112,8 +124,60 @@ class AnalystAgent:
             except Exception as e:
                 logger.error(f"Strategy {name} error on {signal.market_id}: {e}")
 
-        # Async LLM strategy (optional)
-        if allow_llm and self.llm_strategy:
+        # Async LLM strategy or swarm (optional, mutually exclusive)
+        if allow_llm and self.llm_swarm:
+            try:
+                from backend.strategies.llm_strategy import platt_scale
+                MARKET_WEIGHT = 0.67
+                context = {
+                    "question": signal.question,
+                    "yes_price": signal.current_price_yes,
+                    "no_price": signal.current_price_no,
+                    "volume_24h": signal.volume_24h,
+                    "liquidity": signal.liquidity,
+                    "time_to_resolution": str(signal.time_to_resolution),
+                    "category": signal.category,
+                }
+                swarm_result = await self.llm_swarm.evaluate(context)
+                if not swarm_result.blocked and swarm_result.probability is not None:
+                    from backend.models.trade import TradeDirection, TradeSignal
+                    raw_prob = swarm_result.probability
+                    extremized = platt_scale(raw_prob, 1.5)
+                    market_price = signal.current_price_yes
+                    blended = MARKET_WEIGHT * market_price + (1 - MARKET_WEIGHT) * extremized
+                    llm_edge = extremized - market_price
+                    min_edge = 0.05
+                    if abs(llm_edge) >= min_edge:
+                        if llm_edge > 0:
+                            direction = TradeDirection.BUY_YES
+                            target = min(market_price + abs(llm_edge) * 0.6, 0.95)
+                            stop = max(market_price - abs(llm_edge) * 0.4, 0.05)
+                        else:
+                            direction = TradeDirection.BUY_NO
+                            target = max(market_price - abs(llm_edge) * 0.6, 0.05)
+                            stop = min(market_price + abs(llm_edge) * 0.4, 0.95)
+                        confidence = min(0.3 + abs(llm_edge) * 2, 0.80)
+                        swarm_signal = TradeSignal(
+                            market_id=signal.market_id,
+                            direction=direction,
+                            confidence=confidence,
+                            strategy="llm_swarm",
+                            entry_price=market_price,
+                            target_exit_price=target,
+                            stop_loss_price=stop,
+                            expected_value=abs(llm_edge) * confidence * (1 - MARKET_WEIGHT),
+                            position_size_suggestion=0.0,
+                            reasoning=(
+                                f"Swarm raw={raw_prob:.3f} (std={swarm_result.std_dev:.3f}) "
+                                f"→ Platt={extremized:.3f}, edge={llm_edge:+.3f}"
+                            ),
+                        )
+                        results.append(swarm_signal)
+                elif swarm_result.blocked:
+                    logger.info(f"Swarm blocked for {signal.market_id}: {swarm_result.block_reason}")
+            except Exception as e:
+                logger.error(f"LLM swarm error on {signal.market_id}: {e}")
+        elif allow_llm and self.llm_strategy:
             try:
                 llm_signal = await self.llm_strategy.evaluate(signal)
                 if llm_signal:

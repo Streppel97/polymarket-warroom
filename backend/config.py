@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     # Polymarket
     polymarket_api_key: str = ""
     polymarket_wallet_private_key: str = ""
+    polymarket_api_secret: str = ""       # L2 auth (derived from wallet)
+    polymarket_api_passphrase: str = ""   # L2 auth (derived from wallet)
 
     # Risk Management
     max_position_pct: float = 0.05
@@ -65,6 +67,35 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen3:8b"
 
+    # Multi-agent swarm
+    swarm_enabled: bool = False
+    swarm_consensus_threshold: float = 0.15  # max std_dev before blocking trade
+    swarm_agent_model: str = "claude-haiku-4-5-20251001"
+
+    # Category scoring
+    min_category_win_rate: float = 0.40  # block categories with lower win rate (min 10 trades)
+
+    # Live trading 3-gate system
+    # Gate 1: rolling Brier < this threshold (calibration quality)
+    live_gate_brier_threshold: float = 0.15
+    # Gate 2: 30-day win rate >= this threshold (statistical significance)
+    live_gate_win_rate_threshold: float = 0.55
+    # Gate 3: manual override — must be set to True in .env to enable live trading
+    live_trading_confirmed: bool = False
+
+    # Whale tracker (smart money signals)
+    whale_tracking_enabled: bool = False
+    whale_refresh_minutes: int = 30
+
+    # Goose code self-improvement
+    goose_enabled: bool = False
+    goose_port: int = 3001  # port 3000 is reserved for the frontend (Vite)
+
+    # OpenFactVerification (Loki) fact-checking
+    loki_enabled: bool = False
+    openai_api_key: str = ""     # required by Loki (uses GPT-4 by default)
+    serper_api_key: str = ""     # required by Loki for web evidence retrieval
+
     # Telegram
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
@@ -72,6 +103,9 @@ class Settings(BaseSettings):
     # Calibration controls
     # Set to False to use flat position sizing (recommended until LLM calibration is live)
     use_confidence_sizing: bool = False
+    # Brier-penalized Kelly: self-adjusts size downward when calibration is poor
+    brier_kelly_enabled: bool = True
+    brier_kelly_penalty: float = 2.0  # penalty strength c (higher = more aggressive shrinkage)
     # Flat dollar amount per trade when use_confidence_sizing=False
     base_position_size: float = 10.0
     # Hard cap on any trade's entry price (YES or NO side) — never buy shares above this

@@ -50,12 +50,13 @@ class VolumeSpikeStrategy:
         # No momentum (flat) → skip, no clear direction
         if signal.price_change_1h > 0.005:
             direction = TradeDirection.BUY_YES
-            entry_price = signal.current_price_yes
         elif signal.price_change_1h < -0.005:
             direction = TradeDirection.BUY_NO
-            entry_price = signal.current_price_no
         else:
             return None
+
+        # Always use YES price as reference — paper_trading compares all prices in YES space
+        entry_price = signal.current_price_yes
 
         # Confidence based on volume spike magnitude
         confidence = 0.3
@@ -70,14 +71,18 @@ class VolumeSpikeStrategy:
 
         confidence = min(confidence, 0.80)
 
-        # Targets: expect a 5-15% move on breakout
+        # Targets: expect a 5-15% move on breakout (all in YES price space)
         breakout_move = 0.05 + (vol_ratio - self.volume_liquidity_ratio) * 0.02
         breakout_move = min(breakout_move, 0.15)
 
-        target = min(entry_price + breakout_move, 0.95)
-        stop_loss = max(entry_price - breakout_move * 0.5, 0.02)
+        if direction == TradeDirection.BUY_YES:
+            target = min(entry_price + breakout_move, 0.95)
+            stop_loss = max(entry_price - breakout_move * 0.5, 0.02)
+        else:  # BUY_NO: profit when YES goes DOWN
+            target = max(entry_price - breakout_move, 0.05)
+            stop_loss = min(entry_price + breakout_move * 0.5, 0.98)
 
-        ev = (confidence * (target - entry_price)) - ((1 - confidence) * (entry_price - stop_loss))
+        ev = (confidence * abs(target - entry_price)) - ((1 - confidence) * abs(stop_loss - entry_price))
 
         return TradeSignal(
             market_id=signal.market_id,

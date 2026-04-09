@@ -13,7 +13,11 @@ Cooldowns:
 - 30 min after 3 consecutive losses
 """
 
+import glob
+import json
 import logging
+import math
+import os
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -256,30 +260,80 @@ class RiskManager:
         return signal
 
     def _calculate_position_size(self, signal: TradeSignal, portfolio_value: float) -> float:
-        """Quarter-Kelly position sizing (direction-aware).
+        """Brier-penalized Kelly sizing (MarketRegimeNet formula).
 
+        f_raw = 2p - 1  (raw Kelly fraction from confidence)
+        alpha = max(0, 1 - c * brier_rmse / |f_raw|)  (calibration penalty)
+        f_safe = alpha * f_raw  (penalized fraction)
+
+        When Brier score is poor (high RMSE), alpha → 0 → near-zero size automatically.
+        Falls back to quarter-Kelly if brier_kelly_enabled=False.
         Only called when settings.use_confidence_sizing=True.
-        Disabled by default: confidence-based sizing producing negative EV in
-        80-90% bucket. Re-enable after LLM calibration is live (Brier score <0.15).
         """
-        if signal.entry_price <= 0 or signal.stop_loss_price <= 0:
+        p = signal.confidence
+        if p <= 0 or p >= 1:
             return 0
 
-        edge = signal.expected_value
-        win_amount = abs(signal.target_exit_price - signal.entry_price)
-        loss_amount = abs(signal.entry_price - signal.stop_loss_price)
+        if getattr(settings, "brier_kelly_enabled", True):
+            f_raw = 2 * p - 1
+            if abs(f_raw) < 1e-6:
+                return 0
 
-        if loss_amount <= 0:
-            return 0
+            brier_rmse = self._load_latest_brier_rmse()
+            if brier_rmse is not None:
+                c = getattr(settings, "brier_kelly_penalty", 2.0)
+                alpha = max(0.0, 1.0 - c * brier_rmse / abs(f_raw))
+            else:
+                alpha = 1.0  # no penalty until calibration data available
 
-        odds = win_amount / loss_amount
-        if odds <= 0:
-            return 0
+            f_safe = alpha * f_raw
+            f_safe = max(0.0, min(f_safe, settings.max_position_pct))
 
-        kelly = (edge / odds) * 0.25
-        kelly = max(0, min(kelly, 0.1))
+            logger.debug(
+                f"Brier-Kelly: p={p:.3f}, f_raw={f_raw:.3f}, "
+                f"brier_rmse={brier_rmse}, alpha={alpha:.3f}, f_safe={f_safe:.4f}"
+            )
+            return portfolio_value * f_safe
+        else:
+            # Legacy quarter-Kelly
+            edge = signal.expected_value
+            win_amount = abs(signal.target_exit_price - signal.entry_price)
+            loss_amount = abs(signal.entry_price - signal.stop_loss_price)
+            if loss_amount <= 0:
+                return 0
+            odds = win_amount / loss_amount
+            if odds <= 0:
+                return 0
+            kelly = (edge / odds) * 0.25
+            kelly = max(0, min(kelly, 0.1))
+            return portfolio_value * kelly
 
-        return portfolio_value * kelly
+    def _load_latest_brier_rmse(self) -> Optional[float]:
+        """Load the most recent Brier RMSE from data/daily/*/metrics.json."""
+        try:
+            base_dir = os.path.join(os.path.dirname(__file__), "..", "..", "data", "daily")
+            pattern = os.path.join(base_dir, "*", "metrics.json")
+            files = sorted(glob.glob(pattern))
+            if not files:
+                return None
+            latest = files[-1]
+            with open(latest) as f:
+                data = json.load(f)
+            # brier_rmse if pre-computed, otherwise sqrt(brier_score)
+            rmse = data.get("brier_rmse")
+            if rmse is None:
+                brier = (
+                    data.get("brier_score_rolling_200")
+                    or data.get("brier_score_today")
+                    or data.get("brier_score")
+                )
+                if brier is not None:
+                    rmse = math.sqrt(float(brier))
+            if rmse is not None:
+                return float(rmse)
+        except Exception as e:
+            logger.debug(f"Could not load Brier RMSE: {e}")
+        return None
 
     async def _get_daily_loss(self) -> float:
         """Get total realized P&L for today."""
@@ -310,6 +364,55 @@ class RiskManager:
                 return result.scalar() or 0.0
         except Exception:
             return 0.0
+
+    async def get_live_gate_status(self) -> dict:
+        """Return the status of the 3-gate live trading unlock system."""
+        brier_rmse = self._load_latest_brier_rmse()
+        brier_ok = brier_rmse is not None and brier_rmse < math.sqrt(settings.live_gate_brier_threshold)
+
+        # 30-day win rate from closed trades
+        pnls = None
+        try:
+            async with async_session() as session:
+                since = datetime.utcnow() - timedelta(days=30)
+                result = await session.execute(
+                    select(TradeRow.pnl).where(
+                        TradeRow.status.in_(["CLOSED", "STOPPED_OUT"]),
+                        TradeRow.closed_at >= since,
+                    )
+                )
+                pnls = [r[0] or 0.0 for r in result.all()]
+                wr_30d = sum(1 for p in pnls if p > 0) / len(pnls) if pnls else None
+        except Exception:
+            wr_30d = None
+
+        wr_ok = wr_30d is not None and wr_30d >= settings.live_gate_win_rate_threshold
+        manual_ok = getattr(settings, "live_trading_confirmed", False)
+
+        all_open = brier_ok and wr_ok and manual_ok
+
+        return {
+            "gates_open": all_open,
+            "current_mode": settings.trading_mode.value,
+            "gates": {
+                "brier_calibration": {
+                    "passed": brier_ok,
+                    "current": round(brier_rmse, 4) if brier_rmse is not None else None,
+                    "threshold": f"RMSE < {math.sqrt(settings.live_gate_brier_threshold):.4f} "
+                                 f"(Brier < {settings.live_gate_brier_threshold})",
+                },
+                "win_rate_30d": {
+                    "passed": wr_ok,
+                    "current": round(wr_30d, 4) if wr_30d is not None else None,
+                    "threshold": f">= {settings.live_gate_win_rate_threshold:.0%}",
+                    "trade_count": len(pnls) if pnls is not None else 0,
+                },
+                "manual_confirmation": {
+                    "passed": manual_ok,
+                    "note": "Set LIVE_TRADING_CONFIRMED=true in .env to enable",
+                },
+            },
+        }
 
     async def _get_rolling_win_rate(self, window: int = 20) -> float | None:
         """Get win rate of the last N closed trades. Returns None if fewer than N trades."""

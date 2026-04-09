@@ -19,8 +19,97 @@ import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+import httpx
 
 logger = logging.getLogger(__name__)
+
+# Code files that Goose is allowed to edit (relative to repo root)
+_GOOSE_ALLOWED_FILES = {
+    "backend/prompts.py",
+    "backend/strategies/llm_swarm.py",
+    "backend/strategies/momentum.py",
+    "backend/strategies/mean_reversion.py",
+    "backend/strategies/volume_spike.py",
+    "backend/strategies/deadline_scalper.py",
+    "backend/agents/scanner.py",
+}
+
+
+class GooseClient:
+    """HTTP client for the Goose server (block/goose running on port 3001).
+
+    Goose exposes a REST API that lets you create sessions, send messages,
+    and have Goose autonomously edit files and run scripts.
+
+    Installed at: C:\\Users\\thijs\\Downloads\\Leona Mare\\Goose-win32-x64\\dist-windows\\goose.exe
+    Started automatically by Start-WarRoom.ps1 on port 3001.
+    Enable with: GOOSE_ENABLED=true in .env
+    """
+
+    def __init__(self, port: int = 3000):
+        self.base = f"http://localhost:{port}"
+
+    async def is_available(self) -> bool:
+        """Check if goosed is running."""
+        try:
+            async with httpx.AsyncClient(timeout=3) as client:
+                resp = await client.get(f"{self.base}/health")
+                return resp.status_code == 200
+        except Exception:
+            return False
+
+    async def improve_file(self, file_path: str, instruction: str) -> Optional[dict]:
+        """Ask Goose to apply a targeted improvement to a code file.
+
+        Args:
+            file_path: Relative path from repo root (must be in _GOOSE_ALLOWED_FILES)
+            instruction: Plain-English description of the change to make
+
+        Returns dict with keys: success, diff, session_id — or None on failure.
+        """
+        if file_path not in _GOOSE_ALLOWED_FILES:
+            logger.warning(f"GooseClient: {file_path} not in allowed files list — skipped")
+            return None
+
+        try:
+            async with httpx.AsyncClient(timeout=120) as client:
+                # Create a new session
+                sess_resp = await client.post(
+                    f"{self.base}/sessions",
+                    json={"name": f"improvement_{datetime.utcnow().strftime('%H%M%S')}"},
+                )
+                sess_resp.raise_for_status()
+                session_id = sess_resp.json().get("session_id") or sess_resp.json().get("id")
+
+                if not session_id:
+                    logger.error("GooseClient: could not get session_id from goosed")
+                    return None
+
+                # Send the improvement instruction
+                prompt = (
+                    f"Edit the file `{file_path}` with this change:\n\n"
+                    f"{instruction}\n\n"
+                    f"Make only the minimal targeted change described. "
+                    f"Do not change any other code. Show the diff when done."
+                )
+                msg_resp = await client.post(
+                    f"{self.base}/sessions/{session_id}/messages",
+                    json={"content": prompt},
+                )
+                msg_resp.raise_for_status()
+                result = msg_resp.json()
+
+                logger.info(
+                    f"GooseClient: improvement applied to {file_path} "
+                    f"(session={session_id})"
+                )
+                return {"success": True, "session_id": session_id, "result": result}
+
+        except Exception as e:
+            logger.error(f"GooseClient: improve_file failed for {file_path}: {e}")
+            return None
 
 _QUEUE_FILE = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "improvement_queue.json"
@@ -68,11 +157,18 @@ async def run_auto_improvement_cycle(live_baseline: dict | None = None):
         logger.info("Auto-improver: no live baseline available, skipping cycle")
         return
 
+    from backend.config import settings as _settings
+    goose = GooseClient(port=getattr(_settings, "goose_port", 3001)) if getattr(_settings, "goose_enabled", False) else None
+
     for item in pending:
         param = item["parameter"]
         if param not in _ALLOWED_PARAMS:
-            logger.info(f"Auto-improver: param {param!r} not in allowed list, skipping")
-            _update_queue_item(queue, item["run_id"], "skipped", "param not in allowed list")
+            # Not a config param — try Goose for code-level improvements
+            if goose and item.get("target_file") and item.get("code_instruction"):
+                await _try_goose_improvement(goose, item, queue)
+            else:
+                logger.info(f"Auto-improver: param {param!r} not in allowed list, skipping")
+                _update_queue_item(queue, item["run_id"], "skipped", "param not in allowed list")
             continue
 
         try:
@@ -164,6 +260,32 @@ async def run_auto_improvement_cycle(live_baseline: dict | None = None):
             _update_queue_item(queue, item["run_id"], "failed", str(e))
 
     _save_queue(queue)
+
+
+async def _try_goose_improvement(goose: "GooseClient", item: dict, queue: list):
+    """Delegate a code-level improvement to Goose."""
+    run_id = item["run_id"]
+    target_file = item.get("target_file", "")
+    instruction = item.get("code_instruction", "")
+
+    if not await goose.is_available():
+        logger.info("Auto-improver: Goose not running — skipping code improvement")
+        _update_queue_item(queue, run_id, "skipped", "goose not available")
+        return
+
+    result = await goose.improve_file(target_file, instruction)
+    if result and result.get("success"):
+        _log_audit(
+            parameter=f"code:{target_file}",
+            old_value="(previous)",
+            new_value=instruction[:120],
+            reason=f"Goose code improvement (session={result.get('session_id')})",
+            run_id=run_id,
+        )
+        _update_queue_item(queue, run_id, "applied", f"Goose edited {target_file}")
+        logger.info(f"Auto-improver: Goose applied code change to {target_file}")
+    else:
+        _update_queue_item(queue, run_id, "failed", "Goose edit unsuccessful")
 
 
 def _run_validation_backtest(days: int = 30, capital: float = 1000.0) -> dict:
